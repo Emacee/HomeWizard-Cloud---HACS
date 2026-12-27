@@ -10,7 +10,12 @@ from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .coordinator import HomeWizardCloudConfigEntry, HomeWizardCloudCoordinator
+from .coordinator import (
+    CHANGED_STATE,
+    CHANGED_STATUS,
+    HomeWizardCloudConfigEntry,
+    HomeWizardCloudCoordinator,
+)
 from .entity import HomeWizardCloudEntity
 
 PARALLEL_UPDATES = 0
@@ -34,6 +39,7 @@ class CloudConnectionSensor(HomeWizardCloudEntity, BinarySensorEntity):
     _attr_device_class = BinarySensorDeviceClass.CONNECTIVITY
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_translation_key = "cloud_connection"
+    _update_on = frozenset({CHANGED_STATUS})
 
     def __init__(self, coordinator: HomeWizardCloudCoordinator) -> None:
         super().__init__(coordinator, "cloud_connection")
@@ -49,6 +55,7 @@ class MeterOnlineSensor(HomeWizardCloudEntity, BinarySensorEntity):
     _attr_device_class = BinarySensorDeviceClass.CONNECTIVITY
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_translation_key = "meter_online"
+    _update_on = frozenset({CHANGED_STATE, CHANGED_STATUS})
 
     def __init__(self, coordinator: HomeWizardCloudCoordinator) -> None:
         super().__init__(coordinator, "meter_online")

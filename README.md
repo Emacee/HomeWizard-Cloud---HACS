@@ -90,7 +90,8 @@ Assistant's own aiohttp session.
 2. If the account has more than one P1 meter, pick one. To add the others, add the
    integration again: each P1 meter is its own config entry.
 
-If the cloud stops accepting the login, Home Assistant shows a re-authentication
+If the cloud stops accepting the login (three rejected logins in a row, so a single
+hiccup on the cloud side does not count), Home Assistant shows a re-authentication
 prompt.
 
 ### Options (**Configure**)
@@ -99,7 +100,7 @@ prompt.
 |---|---|---|
 | Realtime power stream | on | A second WebSocket with second-by-second power. |
 | Realtime power per phase | on | Also requests L1–L3 from the realtime stream. |
-| Minimum time between updates | 5 s | Home Assistant writes new values at most this often (1–60 s). Lower values put more load on the recorder. |
+| Minimum time between updates | 5 s | Home Assistant writes new values at most this often (1–60 s). Lower values put more load on the recorder. Only values that actually changed are written. |
 
 ## Entities
 
@@ -110,7 +111,7 @@ depends on the smart meter (single or three phase, gas, DSMR version).
 |---|---|---|
 | Power, Power phase 1–3 | `active_power_w`, `active_power_l1..3_w` | Positive = import, negative = export |
 | Voltage (phase 1–3), Current (phase 1–3) | `active_voltage_*`, `active_current_*` | |
-| Energy import / export | `total_power_import_kwh`, otherwise the sum of T1–T4 | Works with the Energy dashboard |
+| Energy import / export | `total_power_import_kwh`, otherwise the sum of T1–T4 | Works with the Energy dashboard. When a tariff register that was part of the sum is missing, the value is *unknown* rather than a lower partial sum |
 | Energy import/export tariff 1–4 | `total_power_*_t1..t4_kwh` | T3/T4 disabled by default |
 | Tariff | `active_tariff` | |
 | Average demand, Peak demand current month (+ timestamp) | `active_power_average_w`, `montly_power_peak_*` | Belgian capacity tariff |
@@ -121,7 +122,8 @@ depends on the smart meter (single or three phase, gas, DSMR version).
 | Cloud connection, P1 meter online | connection state, `online` | Binary sensors |
 
 When the cloud reports the meter as offline (`online: false`), the state sensors
-become *unavailable*.
+and the external meters (gas, water, heat) become *unavailable*. Values that are not
+a finite number, or a tariff outside 1–4, are shown as *unknown*.
 
 ## How it works
 

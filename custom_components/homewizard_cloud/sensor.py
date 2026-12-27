@@ -28,12 +28,21 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
 
 from .coordinator import (
+    CHANGED_REALTIME,
+    CHANGED_STATE,
+    CHANGED_STATUS,
     CloudData,
     HomeWizardCloudConfigEntry,
     HomeWizardCloudCoordinator,
 )
 from .entity import HomeWizardCloudEntity
-from .protocol import external_meters, p1_state, parse_p1_timestamp, sum_tariffs
+from .protocol import (
+    as_float,
+    external_meters,
+    p1_state,
+    parse_p1_timestamp,
+    sum_tariffs,
+)
 
 PARALLEL_UPDATES = 0
 
@@ -42,12 +51,8 @@ TARIFFS = (1, 2, 3, 4)
 
 
 def _number(value: Any) -> float | None:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
+    """Finite number or ``None``; never NaN, infinity or a bool."""
+    return as_float(value)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -93,9 +98,11 @@ def _tariff(data: CloudData) -> str | None:
     if value is None or isinstance(value, bool):
         return None
     try:
-        return str(int(value))
-    except (TypeError, ValueError):
+        tariff = int(value)
+    except (TypeError, ValueError, OverflowError):
         return None
+    # An enum sensor raises on a value outside its options.
+    return str(tariff) if tariff in TARIFFS else None
 
 
 def _peak_timestamp(data: CloudData) -> datetime | None:
@@ -393,17 +400,31 @@ async def async_setup_entry(
     """Add sensors as soon as their value shows up in the stream."""
     coordinator = entry.runtime_data
     added: set[str] = set()
+    realtime_keys = {description.key for description in REALTIME_SENSORS}
 
     @callback
     def _add_new() -> None:
         data = coordinator.data
         if data is None:
             return
+        # Most pushes only carry a realtime sample; new state keys can only
+        # appear with a state change, so skip the scan when nothing can be new.
+        if (
+            CHANGED_STATE not in coordinator.last_changed
+            and CHANGED_STATUS not in coordinator.last_changed
+            and (not coordinator.realtime_enabled or realtime_keys <= added)
+        ):
+            return
         new: list[SensorEntity] = []
         for description in STATE_SENSORS:
             if description.key not in added and description.present_fn(data):
                 added.add(description.key)
-                new.append(HWCloudStateSensor(coordinator, description))
+                sensor_class = (
+                    HWCloudTotalEnergySensor
+                    if description.key in TOTAL_ENERGY_DIRECTIONS
+                    else HWCloudStateSensor
+                )
+                new.append(sensor_class(coordinator, description))
         if coordinator.realtime_enabled:
             for description in REALTIME_SENSORS:
                 if description.key not in added and description.present_fn(data):
@@ -442,6 +463,8 @@ class _HWCloudDescribedSensor(HomeWizardCloudEntity, SensorEntity):
 class HWCloudStateSensor(_HWCloudDescribedSensor):
     """Sensor fed by the state stream."""
 
+    _update_on = frozenset({CHANGED_STATE, CHANGED_STATUS})
+
     @property
     def available(self) -> bool:
         return (
@@ -451,8 +474,51 @@ class HWCloudStateSensor(_HWCloudDescribedSensor):
         )
 
 
+TOTAL_ENERGY_DIRECTIONS: dict[str, str] = {
+    "total_power_import_kwh": "import",
+    "total_power_export_kwh": "export",
+}
+
+
+class HWCloudTotalEnergySensor(HWCloudStateSensor):
+    """Total import/export energy, protected against partial tariff sums.
+
+    Without a total register the value is the sum of the tariff registers. If
+    one of those is briefly missing, the sum would drop and come back, which a
+    ``total_increasing`` sensor records as a meter reset followed by a huge
+    consumption spike in the energy dashboard. So once a tariff register has
+    been part of the sum, the sensor reports unknown rather than a partial sum.
+    """
+
+    def __init__(
+        self,
+        coordinator: HomeWizardCloudCoordinator,
+        description: HWCloudSensorDescription,
+    ) -> None:
+        super().__init__(coordinator, description)
+        self._direction = TOTAL_ENERGY_DIRECTIONS[description.key]
+        self._tariffs_seen: set[int] = set()
+
+    @property
+    def native_value(self) -> float | None:
+        state = p1_state(self.coordinator.data.device)
+        direction = self._direction
+        if _number(state.get(f"total_power_{direction}_kwh")) is None:
+            present = {
+                t
+                for t in TARIFFS
+                if _number(state.get(f"total_power_{direction}_t{t}_kwh")) is not None
+            }
+            if self._tariffs_seen - present:
+                return None
+            self._tariffs_seen |= present
+        return sum_tariffs(state, direction)
+
+
 class HWCloudRealtimeSensor(_HWCloudDescribedSensor):
     """Sensor fed by the second-by-second realtime stream."""
+
+    _update_on = frozenset({CHANGED_REALTIME, CHANGED_STATUS})
 
     @property
     def available(self) -> bool:
@@ -461,6 +527,8 @@ class HWCloudRealtimeSensor(_HWCloudDescribedSensor):
 
 class HWCloudExternalSensor(HomeWizardCloudEntity, SensorEntity):
     """External (M-Bus) meter reported by the P1 meter, e.g. gas."""
+
+    _update_on = frozenset({CHANGED_STATE, CHANGED_STATUS})
 
     def __init__(
         self, coordinator: HomeWizardCloudCoordinator, meter: dict[str, Any]
@@ -495,6 +563,7 @@ class HWCloudExternalSensor(HomeWizardCloudEntity, SensorEntity):
         return (
             super().available
             and self.coordinator.data.state_available
+            and self.coordinator.data.device.get("online", True) is not False
             and self._meter() is not None
         )
 

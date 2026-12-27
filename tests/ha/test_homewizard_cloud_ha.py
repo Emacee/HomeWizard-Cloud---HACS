@@ -9,6 +9,7 @@ Run with the Home Assistant test harness installed:
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from typing import Any
 from unittest.mock import patch
@@ -198,6 +199,7 @@ class FakeStreams:
         self.three_phases = None
         self.realtime_started = False
         self.auth_fail = False
+        self.end_after_state = False
 
     async def run_state_stream(self, client, device_id, on_state, on_connection):
         self.on_state = on_state
@@ -206,6 +208,8 @@ class FakeStreams:
             raise AuthenticationError("revoked")
         on_connection(True)
         on_state(json.loads(json.dumps(STATE_MESSAGE)))
+        if self.end_after_state:
+            return
         await asyncio.Event().wait()
 
     async def run_realtime_stream(
@@ -417,6 +421,87 @@ async def test_diagnostics_redacts(hass: HomeAssistant, streams: FakeStreams) ->
     assert diag["device_message"]["state"]["active_power_w"] == 1234
 
 
+async def _push(hass: HomeAssistant) -> None:
+    await asyncio.sleep(1.1)
+    await hass.async_block_till_done()
+
+
+async def test_unchanged_state_is_not_rewritten(
+    hass: HomeAssistant, streams: FakeStreams
+) -> None:
+    await _setup(hass)
+    power = "sensor.p1_meter_huis_oma_power"
+    before = hass.states.get(power).last_reported
+
+    # The same document again: nothing to write.
+    streams.on_state(json.loads(json.dumps(STATE_MESSAGE)))
+    await _push(hass)
+    assert hass.states.get(power).last_reported == before
+
+    # A realtime sample does not touch the state sensors either.
+    streams.on_realtime_connection(True)
+    streams.on_realtime(RealtimeMeasurement(None, 10.0, []))
+    await _push(hass)
+    streams.on_realtime(RealtimeMeasurement(None, 11.0, []))
+    await _push(hass)
+    assert hass.states.get(power).last_reported == before
+    assert hass.states.get("sensor.p1_meter_huis_oma_power_realtime").state == "11.0"
+
+    # A real change is written.
+    message = json.loads(json.dumps(STATE_MESSAGE))
+    message["state"]["active_power_w"] = 99
+    streams.on_state(message)
+    await _push(hass)
+    assert hass.states.get(power).state == "99.0"
+
+
+async def test_partial_tariff_sum_reports_unknown(
+    hass: HomeAssistant, streams: FakeStreams
+) -> None:
+    await _setup(hass)
+    energy = "sensor.p1_meter_huis_oma_energy_import"
+    assert float(hass.states.get(energy).state) == pytest.approx(3000.75)
+
+    message = json.loads(json.dumps(STATE_MESSAGE))
+    del message["state"]["total_power_import_t2_kwh"]
+    streams.on_state(message)
+    await _push(hass)
+    # Not 1000.5: that would look like a meter reset in the energy dashboard.
+    assert hass.states.get(energy).state == "unknown"
+
+    streams.on_state(json.loads(json.dumps(STATE_MESSAGE)))
+    await _push(hass)
+    assert float(hass.states.get(energy).state) == pytest.approx(3000.75)
+
+
+async def test_bad_values_do_not_break_updates(
+    hass: HomeAssistant, streams: FakeStreams
+) -> None:
+    await _setup(hass)
+    message = json.loads(json.dumps(STATE_MESSAGE))
+    message["state"]["active_tariff"] = 7
+    message["state"]["active_voltage_l1_v"] = float("nan")
+    message["state"]["active_power_w"] = 5
+    streams.on_state(message)
+    await _push(hass)
+    assert hass.states.get("sensor.p1_meter_huis_oma_tariff").state == "unknown"
+    assert (
+        hass.states.get("sensor.p1_meter_huis_oma_voltage_phase_1").state == "unknown"
+    )
+    assert hass.states.get("sensor.p1_meter_huis_oma_power").state == "5.0"
+
+
+async def test_stopped_stream_shows_disconnected(
+    hass: HomeAssistant, streams: FakeStreams
+) -> None:
+    streams.end_after_state = True
+    await _setup(hass)
+    assert (
+        hass.states.get("binary_sensor.p1_meter_huis_oma_cloud_connection").state
+        == "off"
+    )
+
+
 # --------------------------------------------------------- client vs fake cloud
 
 
@@ -569,3 +654,35 @@ async def test_client_bad_password(fake_cloud) -> None:
     async with aiohttp.ClientSession() as session:
         with pytest.raises(AuthenticationError):
             await hwc_api.async_validate(session, "a@b.nl", "wrong")
+
+
+async def test_stream_tolerates_a_single_rejected_login() -> None:
+    client = HomeWizardCloudClient(None, "a@b.nl", "secret")
+    calls = 0
+
+    async def session(*_args: Any) -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            return True
+        raise AuthenticationError("blip")
+
+    with (
+        patch.object(client, "_state_session", session),
+        patch.object(hwc_api, "BACKOFF_MIN", 0),
+        patch.object(hwc_api, "BACKOFF_MAX", 0),
+        patch.object(hwc_api.random, "uniform", return_value=0),
+        pytest.raises(AuthenticationError),
+    ):
+        await client.run_state_stream(DEVICE_ID, lambda _d: None, lambda _c: None)
+    # Two rejections, a good session (resets the count), then three in a row.
+    assert calls == 6
+
+
+def test_basic_auth_header() -> None:
+    assert hwc_api._basic_auth_header("a@b.nl", "pässword") == (
+        "Basic " + base64.b64encode("a@b.nl:pässword".encode("latin-1")).decode()
+    )
+    assert hwc_api._basic_auth_header("a@b.nl", "密码") == (
+        "Basic " + base64.b64encode("a@b.nl:密码".encode()).decode()
+    )

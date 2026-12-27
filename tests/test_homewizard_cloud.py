@@ -241,3 +241,25 @@ def test_external_meters_and_state():
     assert protocol.external_meters({}) == []
     assert protocol.p1_state({"state": state}) is state
     assert protocol.p1_state({}) == {}
+
+
+def test_as_float_rejects_non_finite():
+    assert protocol.as_float("12.5") == 12.5
+    assert protocol.as_float(float("nan")) is None
+    assert protocol.as_float(float("inf")) is None
+    assert protocol.as_float("1e999") is None
+    assert protocol.as_float(True) is None
+    assert protocol.as_float(None) is None
+
+
+def test_apply_patch_ignores_non_ascii_index():
+    document = {"state": {"external": [{"value": 1}]}}
+    patch = [{"op": "replace", "path": "/state/external/²/value", "value": 2}]
+    assert protocol.apply_patch(document, patch) is False
+    assert document["state"]["external"][0]["value"] == 1
+
+
+def test_parse_realtime_bad_epoch():
+    measurement = protocol.parse_realtime({"time": 1e300, "wattage": 5})
+    assert measurement.timestamp is None
+    assert measurement.power == 5

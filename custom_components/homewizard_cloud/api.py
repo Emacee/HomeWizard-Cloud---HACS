@@ -7,7 +7,7 @@ extra requirements. Message building and parsing live in ``protocol.py``.
 from __future__ import annotations
 
 import asyncio
-import json
+import base64
 import logging
 import random
 import time
@@ -15,6 +15,7 @@ from collections.abc import Callable
 from typing import Any
 
 import aiohttp
+from homeassistant.util.json import json_loads
 
 from .protocol import (
     AUTH_URL,
@@ -40,6 +41,8 @@ from .protocol import (
 _LOGGER = logging.getLogger(__name__)
 
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30)
+# Opening a WebSocket (DNS, TLS, upgrade) may not hang longer than this.
+CONNECT_TIMEOUT = 30
 HELLO_TIMEOUT = 15
 # No state message for this long → resubscribe; still nothing after another
 # STALE_GRACE seconds → reconnect. The state stream normally pushes a patch at
@@ -51,10 +54,32 @@ REALTIME_STALE_AFTER = 60
 BACKOFF_MIN = 10
 BACKOFF_MAX = 300
 WS_HEARTBEAT = 30
+# A stream only gives up (→ reauthentication) after this many rejected logins
+# in a row, so one spurious 401/403 from the cloud does not stop the
+# integration until the user steps in.
+AUTH_FAILURES_BEFORE_REAUTH = 3
+# The realtime stream cannot tell a rejected token from a meter without data.
+# It forces a fresh login at most this often (seconds) while it stays silent.
+FORCED_LOGIN_INTERVAL = 3600
 
 StateCallback = Callable[[dict[str, Any]], None]
 RealtimeCallback = Callable[[RealtimeMeasurement], None]
 ConnectionCallback = Callable[[bool], None]
+
+
+def _basic_auth_header(email: str, password: str) -> str:
+    """Return an HTTP Basic ``Authorization`` value.
+
+    Encoded as latin-1 like ``aiohttp.BasicAuth`` always did, so existing
+    accounts keep working; characters outside latin-1 fall back to UTF-8
+    instead of failing.
+    """
+    raw = f"{email}:{password}"
+    try:
+        encoded = raw.encode("latin-1")
+    except UnicodeEncodeError:
+        encoded = raw.encode("utf-8")
+    return "Basic " + base64.b64encode(encoded).decode("ascii")
 
 
 class HomeWizardCloudError(Exception):
@@ -94,8 +119,10 @@ class HomeWizardCloudClient:
         try:
             async with self._session.get(
                 AUTH_URL,
-                auth=aiohttp.BasicAuth(self._email, self._password),
-                headers={"Content-Type": "application/json"},
+                headers={
+                    "Authorization": _basic_auth_header(self._email, self._password),
+                    "Content-Type": "application/json",
+                },
                 timeout=REQUEST_TIMEOUT,
             ) as resp:
                 if resp.status in (400, 401, 403):
@@ -123,9 +150,14 @@ class HomeWizardCloudClient:
                 return self._token
             return await self._authenticate()
 
-    def invalidate_token(self) -> None:
-        """Force a fresh login on the next request."""
-        self._token_expires = 0.0
+    def invalidate_token(self, token: str | None = None) -> None:
+        """Force a fresh login on the next request.
+
+        With ``token`` given, only that token is invalidated: a token that
+        another stream has refreshed in the meantime is left alone.
+        """
+        if token is None or token == self._token:
+            self._token_expires = 0.0
 
     # ------------------------------------------------------------ http API
 
@@ -142,7 +174,7 @@ class HomeWizardCloudClient:
                     timeout=REQUEST_TIMEOUT,
                 ) as resp:
                     if resp.status in (401, 403) and attempt == 0:
-                        self.invalidate_token()
+                        self.invalidate_token(token)
                         continue
                     if resp.status != 200:
                         raise CannotConnect(
@@ -163,6 +195,11 @@ class HomeWizardCloudClient:
         self._message_id += 1
         return self._message_id
 
+    async def _ws_connect(self, url: str) -> aiohttp.ClientWebSocketResponse:
+        """Open a WebSocket, bounded by ``CONNECT_TIMEOUT``."""
+        async with asyncio.timeout(CONNECT_TIMEOUT):
+            return await self._session.ws_connect(url, heartbeat=WS_HEARTBEAT)
+
     async def run_state_stream(
         self,
         device_id: str,
@@ -172,19 +209,37 @@ class HomeWizardCloudClient:
         """Keep the device state stream running until cancelled.
 
         ``on_state`` receives the full device message after every change.
-        Raises :class:`AuthenticationError` when the credentials stop working.
+        ``on_connection(True)`` is reported once a session delivers its first
+        device message, ``on_connection(False)`` when the session ends.
+        Raises :class:`AuthenticationError` when the credentials keep being
+        rejected; every other failure is retried with a backoff.
         """
         backoff = BACKOFF_MIN
+        auth_failures = 0
         while True:
+            received = False
             try:
                 received = await self._state_session(device_id, on_state, on_connection)
-            except AuthenticationError:
-                on_connection(False)
-                raise
+                auth_failures = 0
+            except AuthenticationError as err:
+                auth_failures += 1
+                if auth_failures >= AUTH_FAILURES_BEFORE_REAUTH:
+                    on_connection(False)
+                    raise
+                _LOGGER.debug(
+                    "Login rejected (%s of %s), retrying: %s",
+                    auth_failures,
+                    AUTH_FAILURES_BEFORE_REAUTH,
+                    err,
+                )
             except (aiohttp.ClientError, TimeoutError, CannotConnect, OSError) as err:
-                on_connection(False)
                 _LOGGER.debug("State stream for %s dropped: %s", device_id, err)
-                received = False
+            except Exception:
+                # Never let an unforeseen error stop the stream for good.
+                _LOGGER.exception(
+                    "Unexpected error in the state stream for %s; reconnecting",
+                    device_id,
+                )
             on_connection(False)
             backoff = BACKOFF_MIN if received else min(backoff * 2, BACKOFF_MAX)
             delay = backoff + random.uniform(0, 3)
@@ -200,13 +255,13 @@ class HomeWizardCloudClient:
         """Run one state WebSocket session. Returns whether data was received."""
         received = False
         token = await self.async_get_token()
-        async with self._session.ws_connect(MAIN_WS_URL, heartbeat=WS_HEARTBEAT) as ws:
+        async with await self._ws_connect(MAIN_WS_URL) as ws:
             await ws.send_json(build_hello(token, self._next_message_id()))
             accepted = await self._await_hello(ws)
             if not accepted:
                 # Token may have been revoked server side: log in again. A
                 # rejected login raises AuthenticationError (→ reauth).
-                self.invalidate_token()
+                self.invalidate_token(token)
                 await self.async_get_token()
                 _LOGGER.warning(
                     "HomeWizard cloud did not accept the session; retrying with a fresh token"
@@ -214,16 +269,23 @@ class HomeWizardCloudClient:
                 return False
 
             await ws.send_json(build_subscribe(device_id, self._next_message_id()))
-            on_connection(True)
             _LOGGER.debug("Subscribed to %s", device_id)
 
             document: dict[str, Any] | None = None
             resubscribed = False
+            # Staleness is measured from the last message about *this* device,
+            # so unrelated chatter on the socket cannot hide a dead stream.
+            last_data = time.monotonic()
             while True:
-                timeout = STALE_GRACE if resubscribed else STALE_AFTER
-                try:
-                    msg = await ws.receive(timeout=timeout)
-                except TimeoutError:
+                limit = STALE_GRACE if resubscribed else STALE_AFTER
+                remaining = last_data + limit - time.monotonic()
+                msg = None
+                if remaining > 0:
+                    try:
+                        msg = await ws.receive(timeout=remaining)
+                    except TimeoutError:
+                        msg = None
+                if msg is None:
                     if resubscribed:
                         _LOGGER.debug("State stream stale, reconnecting")
                         return received
@@ -234,6 +296,7 @@ class HomeWizardCloudClient:
                         build_subscribe(device_id, self._next_message_id())
                     )
                     resubscribed = True
+                    last_data = time.monotonic()
                     continue
 
                 if msg.type in (
@@ -246,7 +309,7 @@ class HomeWizardCloudClient:
                 if msg.type != aiohttp.WSMsgType.TEXT:
                     continue
                 try:
-                    message = json.loads(msg.data)
+                    message = json_loads(msg.data)
                 except ValueError:
                     continue
                 if not isinstance(message, dict):
@@ -254,7 +317,7 @@ class HomeWizardCloudClient:
 
                 if is_auth_error(message):
                     _LOGGER.debug("State stream reported an auth problem: %s", message)
-                    self.invalidate_token()
+                    self.invalidate_token(token)
                     await self.async_get_token()
                     return received
 
@@ -269,8 +332,9 @@ class HomeWizardCloudClient:
                         device_id,
                     ):
                         continue
+                    last_data = time.monotonic()
+                    resubscribed = False
                     if not apply_patch(document, message.get("patch")):
-                        resubscribed = False
                         continue
                 elif kind == "error":
                     _LOGGER.debug("State stream error message: %s", message)
@@ -278,8 +342,11 @@ class HomeWizardCloudClient:
                 else:
                     continue
 
-                received = True
+                last_data = time.monotonic()
                 resubscribed = False
+                if not received:
+                    received = True
+                    on_connection(True)
                 on_state(document)
 
     async def _await_hello(self, ws: aiohttp.ClientWebSocketResponse) -> bool:
@@ -295,7 +362,7 @@ class HomeWizardCloudClient:
             if msg.type != aiohttp.WSMsgType.TEXT:
                 return False
             try:
-                result = hello_accepted(json.loads(msg.data))
+                result = hello_accepted(json_loads(msg.data))
             except ValueError:
                 continue
             if result is not None:
@@ -308,47 +375,94 @@ class HomeWizardCloudClient:
         on_measurement: RealtimeCallback,
         on_connection: ConnectionCallback,
     ) -> None:
-        """Keep the realtime power stream running until cancelled."""
+        """Keep the realtime power stream running until cancelled.
+
+        Raises :class:`AuthenticationError` when the credentials keep being
+        rejected; every other failure is retried with a backoff.
+        """
         backoff = BACKOFF_MIN
+        auth_failures = 0
+        last_forced_login: float | None = None
         while True:
             received = False
+            token: str | None = None
             try:
                 token = await self.async_get_token()
-                async with self._session.ws_connect(
-                    REALTIME_WS_URL, heartbeat=WS_HEARTBEAT
-                ) as ws:
-                    await ws.send_json(
-                        build_realtime_subscribe(token, device_id, three_phases)
-                    )
-                    while True:
-                        try:
-                            msg = await ws.receive(timeout=REALTIME_STALE_AFTER)
-                        except TimeoutError:
-                            _LOGGER.debug("Realtime stream silent, reconnecting")
-                            break
-                        if msg.type != aiohttp.WSMsgType.TEXT:
-                            break
-                        try:
-                            measurement = parse_realtime(json.loads(msg.data))
-                        except ValueError:
-                            continue
-                        if measurement is None:
-                            continue
-                        if not received:
-                            received = True
-                            on_connection(True)
-                        on_measurement(measurement)
-            except AuthenticationError:
-                on_connection(False)
-                raise
+                auth_failures = 0
+                received = await self._realtime_session(
+                    token, device_id, three_phases, on_measurement, on_connection
+                )
+            except AuthenticationError as err:
+                auth_failures += 1
+                if auth_failures >= AUTH_FAILURES_BEFORE_REAUTH:
+                    on_connection(False)
+                    raise
+                _LOGGER.debug(
+                    "Login rejected (%s of %s), retrying: %s",
+                    auth_failures,
+                    AUTH_FAILURES_BEFORE_REAUTH,
+                    err,
+                )
             except (aiohttp.ClientError, TimeoutError, CannotConnect, OSError) as err:
                 _LOGGER.debug("Realtime stream for %s dropped: %s", device_id, err)
+            except Exception:
+                # Never let an unforeseen error stop the stream for good.
+                _LOGGER.exception(
+                    "Unexpected error in the realtime stream for %s; reconnecting",
+                    device_id,
+                )
             on_connection(False)
-            if not received:
-                # Possibly an expired token that the stream rejects silently.
-                self.invalidate_token()
+            if received:
+                last_forced_login = None
+            elif token is not None:
+                # Possibly a token that the stream rejects silently. Do not
+                # log in again on every attempt: a meter that simply has no
+                # realtime data would otherwise cause a login every few minutes.
+                now = time.monotonic()
+                if (
+                    last_forced_login is None
+                    or now - last_forced_login >= FORCED_LOGIN_INTERVAL
+                ):
+                    last_forced_login = now
+                    self.invalidate_token(token)
             backoff = BACKOFF_MIN if received else min(backoff * 2, BACKOFF_MAX)
             await asyncio.sleep(backoff + random.uniform(0, 3))
+
+    async def _realtime_session(
+        self,
+        token: str,
+        device_id: str,
+        three_phases: bool,
+        on_measurement: RealtimeCallback,
+        on_connection: ConnectionCallback,
+    ) -> bool:
+        """Run one realtime WebSocket session. Returns whether data was received."""
+        received = False
+        async with await self._ws_connect(REALTIME_WS_URL) as ws:
+            await ws.send_json(build_realtime_subscribe(token, device_id, three_phases))
+            last_data = time.monotonic()
+            while True:
+                remaining = last_data + REALTIME_STALE_AFTER - time.monotonic()
+                if remaining <= 0:
+                    _LOGGER.debug("Realtime stream silent, reconnecting")
+                    return received
+                try:
+                    msg = await ws.receive(timeout=remaining)
+                except TimeoutError:
+                    continue
+                if msg.type != aiohttp.WSMsgType.TEXT:
+                    return received
+                try:
+                    measurement = parse_realtime(json_loads(msg.data))
+                except ValueError:
+                    continue
+                if measurement is None:
+                    continue
+                last_data = time.monotonic()
+                if not received:
+                    received = True
+                    on_connection(True)
+                on_measurement(measurement)
 
 
 async def async_validate(

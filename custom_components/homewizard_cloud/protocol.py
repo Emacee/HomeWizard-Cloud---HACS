@@ -21,6 +21,7 @@ later implementations (jtebbens/com.homewizard, MauroDruwel/homewizard-cloud):
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Final
@@ -224,7 +225,7 @@ def apply_patch(document: dict[str, Any], patch: Any) -> bool:
                     target[part] = {}
                 target = target[part]
             elif (
-                isinstance(target, list) and part.isdigit() and int(part) < len(target)
+                isinstance(target, list) and _is_index(part) and int(part) < len(target)
             ):
                 target = target[int(part)]
             else:
@@ -245,7 +246,7 @@ def apply_patch(document: dict[str, Any], patch: Any) -> bool:
             if last == "-" and op == "add":
                 target.append(operation.get("value"))
                 changed = True
-            elif last.isdigit():
+            elif _is_index(last):
                 index = int(last)
                 if op == "remove" and index < len(target):
                     del target[index]
@@ -262,15 +263,31 @@ def apply_patch(document: dict[str, Any], patch: Any) -> bool:
 _MISSING = object()
 
 
-def _as_float(value: Any) -> float | None:
+def _is_index(part: str) -> bool:
+    """Return whether a path segment is a plain list index.
+
+    ``str.isdigit`` alone also accepts characters such as ``²`` that ``int``
+    rejects.
+    """
+    return part.isascii() and part.isdigit()
+
+
+def as_float(value: Any) -> float | None:
+    """Return ``value`` as a finite float, or ``None`` when it is not one.
+
+    NaN and infinity are rejected: Python's JSON parser accepts them, but they
+    are never a valid meter reading.
+    """
     if isinstance(value, bool) or value is None:
         return None
-    if isinstance(value, (int, float)):
-        return float(value)
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return number if math.isfinite(number) else None
+
+
+_as_float = as_float
 
 
 def _as_datetime(value: Any) -> datetime | None:
@@ -278,8 +295,11 @@ def _as_datetime(value: Any) -> datetime | None:
         return None
     if isinstance(value, (int, float)):
         # Seconds or milliseconds since the epoch.
-        seconds = value / 1000 if value > 1e11 else value
-        return datetime.fromtimestamp(seconds, tz=UTC)
+        try:
+            seconds = value / 1000 if value > 1e11 else value
+            return datetime.fromtimestamp(seconds, tz=UTC)
+        except (OverflowError, OSError, ValueError):
+            return None
     if isinstance(value, str):
         try:
             parsed = datetime.fromisoformat(value)
@@ -313,7 +333,7 @@ def parse_p1_timestamp(value: Any) -> datetime | None:
     localised by the caller. ISO strings and epoch numbers are accepted too.
     """
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        if value > 1e11 and value < 1e12 and len(str(int(value))) == 12:
+        if 1e11 < value < 1e12:
             value = str(int(value))
         else:
             return _as_datetime(value)

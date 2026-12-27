@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.1.2 — 2026-12-27
+Reliability:
+- A single rejected login no longer stops the streams and asks for new credentials:
+  re-authentication starts after three rejected logins in a row.
+- Opening a WebSocket times out after 30 s instead of possibly hanging forever.
+- An unexpected error inside a stream reconnects instead of silently stopping it. If
+  a stream does stop, the cloud connection shows *off* and the sensors become
+  unavailable, instead of keeping frozen values.
+- The state stream counts silence from the last message about this meter, so other
+  traffic on the socket cannot hide a dead stream.
+- One failing entity no longer prevents the other entities from updating.
+- After a reconnect the entities become unavailable exactly when the grace period of
+  the stream that dropped ends (before, a second drop could postpone it).
+- A token refreshed by one stream is no longer thrown away by the other stream.
+- When the realtime stream stays silent, it forces a fresh login at most once an
+  hour instead of on every retry.
+- Energy import/export: a briefly missing tariff register now gives *unknown*
+  instead of a lower sum, which the Energy dashboard recorded as a meter reset
+  followed by a huge spike.
+- NaN, infinity and unreadable epoch times are treated as missing values; a tariff
+  outside 1–4 shows *unknown* instead of breaking the update.
+- External meters (gas, water, heat) become unavailable when the P1 meter is offline,
+  like the other state sensors.
+
+Resource use:
+- Entities only write their state when their value or availability changed. Before,
+  every push (every 5 s by default with the realtime stream) rewrote all ~40
+  entities of the meter.
+- Realtime samples only update the realtime sensors, state changes only the state
+  sensors; the scan for new sensors is skipped for realtime-only pushes.
+- The device document is copied once per push to the entities, not on every patch.
+- WebSocket messages are parsed with Home Assistant's faster JSON parser (orjson),
+  which also rejects NaN/Infinity.
+
+Maintenance:
+- Login uses an explicit Basic `Authorization` header (same encoding as before);
+  `aiohttp.BasicAuth` is deprecated and will be removed in aiohttp 4.
+- CI tests on Python 3.13 (newest Home Assistant for 3.13) and 3.14 (current Home
+  Assistant), installs the library versions Home Assistant pins itself, pins GitHub
+  Actions to commit SHAs (checkout and setup-python v7), runs with read-only
+  permissions, and Dependabot keeps actions and test requirements up to date.
+- ruff 0.17.4 → 0.17.8.
+
 ## 0.1.1 — 2026-11-07
 - Moved from the private `Emacee/ha-app` monorepo to its own public repository, so it
   can be installed through HACS as a custom repository.

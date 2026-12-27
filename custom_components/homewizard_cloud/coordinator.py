@@ -6,8 +6,9 @@ import asyncio
 import copy
 import logging
 import time
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Final
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
@@ -34,6 +35,13 @@ _LOGGER = logging.getLogger(__name__)
 AVAILABILITY_GRACE = 180
 # How long setup waits for the first full device state before continuing.
 FIRST_STATE_TIMEOUT = 30
+
+# What a push to the entities carries, so entities can skip work that does not
+# concern them. STATUS (connection or availability) concerns every entity.
+CHANGED_STATE: Final = "state"
+CHANGED_REALTIME: Final = "realtime"
+CHANGED_STATUS: Final = "status"
+CHANGED_ALL: Final = frozenset({CHANGED_STATE, CHANGED_REALTIME, CHANGED_STATUS})
 
 
 @dataclass
@@ -91,12 +99,22 @@ class HomeWizardCloudCoordinator(DataUpdateCoordinator[CloudData]):
         self._pending_push: CALLBACK_TYPE | None = None
         self._availability_check: CALLBACK_TYPE | None = None
         self._tasks: list[asyncio.Task] = []
+        self._listener_error_logged = False
+        # The client keeps patching the document it hands over; it is copied
+        # once per push to the entities, not on every patch.
+        self._live_device: dict[str, Any] | None = None
+        self._device_dirty = False
+        self._pending_changes: set[str] = set()
+        # What the latest push to the entities carried (see CHANGED_*).
+        self.last_changed: frozenset[str] = CHANGED_ALL
 
     # --------------------------------------------------------------- setup
 
     async def _async_update_data(self) -> CloudData:
         """Initial load only: log in, start the streams, wait for a first state."""
         if self.data is not None:
+            # A manual refresh (e.g. homeassistant.update_entity).
+            self.last_changed = CHANGED_ALL
             return self._snapshot()
         try:
             await self.client.async_authenticate()
@@ -127,7 +145,8 @@ class HomeWizardCloudCoordinator(DataUpdateCoordinator[CloudData]):
                 self._guard(
                     self.client.run_state_stream(
                         self.device_id, self._on_state, self._on_state_connection
-                    )
+                    ),
+                    self._on_state_connection,
                 ),
                 f"{DOMAIN}_state_{self.device_id}",
             )
@@ -142,13 +161,18 @@ class HomeWizardCloudCoordinator(DataUpdateCoordinator[CloudData]):
                             self.three_phases,
                             self._on_realtime,
                             self._on_realtime_connection,
-                        )
+                        ),
+                        self._on_realtime_connection,
                     ),
                     f"{DOMAIN}_realtime_{self.device_id}",
                 )
             )
 
-    async def _guard(self, stream) -> None:
+    async def _guard(
+        self,
+        stream: Coroutine[Any, Any, None],
+        on_connection: Callable[[bool], None],
+    ) -> None:
         """Turn a credential failure inside a stream into a reauth flow."""
         try:
             await stream
@@ -159,9 +183,14 @@ class HomeWizardCloudCoordinator(DataUpdateCoordinator[CloudData]):
             raise
         except Exception:
             _LOGGER.exception("HomeWizard cloud stream stopped unexpectedly")
+        else:
+            _LOGGER.error("HomeWizard cloud stream ended unexpectedly")
         finally:
             # Do not keep setup waiting for a state that will never come.
             self._first_state.set()
+        # Only reached when the stream stopped by itself: a stopped stream must
+        # never leave its entities looking connected with frozen values.
+        on_connection(False)
 
     async def async_shutdown(self) -> None:
         """Stop streams and timers."""
@@ -179,9 +208,10 @@ class HomeWizardCloudCoordinator(DataUpdateCoordinator[CloudData]):
 
     @callback
     def _on_state(self, document: dict[str, Any]) -> None:
-        # Deep copy: the client keeps mutating its document with later patches.
-        self._device = copy.deepcopy(document)
+        self._live_device = document
+        self._device_dirty = True
         self._last_state_update = time.time()
+        self._pending_changes.add(CHANGED_STATE)
         self._first_state.set()
         self._schedule_push()
 
@@ -191,12 +221,14 @@ class HomeWizardCloudCoordinator(DataUpdateCoordinator[CloudData]):
             return
         self._state_connected = connected
         self._state_lost_at = None if connected else time.monotonic()
+        self._pending_changes.add(CHANGED_STATUS)
         self._schedule_availability_check()
         self._schedule_push(force=True)
 
     @callback
     def _on_realtime(self, measurement: RealtimeMeasurement) -> None:
         self._realtime = measurement
+        self._pending_changes.add(CHANGED_REALTIME)
         self._schedule_push()
 
     @callback
@@ -205,6 +237,7 @@ class HomeWizardCloudCoordinator(DataUpdateCoordinator[CloudData]):
             return
         self._realtime_connected = connected
         self._realtime_lost_at = None if connected else time.monotonic()
+        self._pending_changes.add(CHANGED_STATUS)
         self._schedule_availability_check()
         self._schedule_push(force=True)
 
@@ -232,7 +265,30 @@ class HomeWizardCloudCoordinator(DataUpdateCoordinator[CloudData]):
             self._pending_push()
             self._pending_push = None
         self._last_push = time.monotonic()
+        self.last_changed = frozenset(self._pending_changes) or frozenset(
+            {CHANGED_STATUS}
+        )
+        self._pending_changes.clear()
         self.async_set_updated_data(self._snapshot())
+
+    @callback
+    def async_update_listeners(self) -> None:
+        """Update all listeners; one failing listener must not stop the rest.
+
+        The stock implementation lets the exception of one entity propagate,
+        which would skip the remaining entities and reach the stream that
+        delivered the data.
+        """
+        for update_callback, _ in list(self._listeners.values()):
+            try:
+                update_callback()
+            except Exception:
+                if not self._listener_error_logged:
+                    self._listener_error_logged = True
+                    _LOGGER.exception(
+                        "Error while updating an entity of %s (logged once)",
+                        self.device_id,
+                    )
 
     @callback
     def _schedule_availability_check(self) -> None:
@@ -240,17 +296,24 @@ class HomeWizardCloudCoordinator(DataUpdateCoordinator[CloudData]):
         if self._availability_check is not None:
             self._availability_check()
             self._availability_check = None
-        if self._state_lost_at is None and self._realtime_lost_at is None:
+        # Wake up when the earliest grace period that is still running ends.
+        now = time.monotonic()
+        pending = [
+            lost_at + AVAILABILITY_GRACE - now
+            for lost_at in (self._state_lost_at, self._realtime_lost_at)
+            if lost_at is not None and lost_at + AVAILABILITY_GRACE > now
+        ]
+        if not pending:
             return
 
         @callback
         def _check(_now: Any) -> None:
             self._availability_check = None
+            self._pending_changes.add(CHANGED_STATUS)
             self._push()
+            self._schedule_availability_check()
 
-        self._availability_check = async_call_later(
-            self.hass, AVAILABILITY_GRACE + 1, _check
-        )
+        self._availability_check = async_call_later(self.hass, min(pending) + 1, _check)
 
     def _available(
         self, connected: bool, lost_at: float | None, has_data: bool
@@ -262,6 +325,10 @@ class HomeWizardCloudCoordinator(DataUpdateCoordinator[CloudData]):
         return time.monotonic() - lost_at < AVAILABILITY_GRACE
 
     def _snapshot(self) -> CloudData:
+        if self._device_dirty and self._live_device is not None:
+            # Deep copy: the client keeps mutating its document with patches.
+            self._device = copy.deepcopy(self._live_device)
+            self._device_dirty = False
         return CloudData(
             device=self._device,
             realtime=self._realtime,
